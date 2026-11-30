@@ -6,6 +6,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
   group: pr-${{ github.workflow }}-${{ github.event.pull_request.number }}
@@ -14,7 +15,10 @@ concurrency:
 jobs:
   semver-check:
     name: SemVer & PR Label Check
+    if: github.event.action != 'edited' || github.event.changes.title != null
     runs-on: ubuntu-latest
+    outputs:
+      needs_build: ${{ steps.changes.outputs.needs_build }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -30,18 +34,49 @@ jobs:
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
           BASE_REF: ${{ github.base_ref }}
         run: |
-          git fetch origin "$BASE_REF" --depth=1 || true
+          git fetch origin "$BASE_REF" || true
           python3 .github/scripts/check_semver.py \
             --mode pr \
             --base-ref "$BASE_REF" \
             --pr-title "$PR_TITLE" \
-            --pr-labels "$PR_LABELS"
+            --pr-labels "$PR_LABELS" \
+            --pr-number "$PR_NUMBER"
+
+      - name: Detect if Android build is required
+        id: changes
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          NEEDS_BUILD="false"
+          if ! git rev-parse --verify "origin/$BASE_REF" >/dev/null 2>&1; then
+            NEEDS_BUILD="true"
+          elif CHANGED_FILES="$(git diff --name-only "origin/${BASE_REF}...HEAD" 2>/dev/null || git diff --name-only "origin/${BASE_REF}" HEAD)"; then
+            echo "Changed files:"
+            echo "${CHANGED_FILES:-<none>}"
+            while IFS= read -r file; do
+              [ -z "$file" ] && continue
+              case "$file" in
+                app/*|gradle/*|build.gradle.kts|settings.gradle.kts|gradle.properties|gradlew|gradlew.bat|.github/*)
+                  NEEDS_BUILD="true"
+                  break
+                  ;;
+              esac
+            done <<< "$CHANGED_FILES"
+          else
+            NEEDS_BUILD="true"
+          fi
+          echo "needs_build=${NEEDS_BUILD}" >> "$GITHUB_OUTPUT"
+          echo "Android build required: ${NEEDS_BUILD}"
 
   test-build:
     name: Unit Tests, Lint & Test APK
     needs: semver-check
+    if: ${{ needs.semver-check.outputs.needs_build == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository

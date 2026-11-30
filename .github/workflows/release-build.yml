@@ -17,9 +17,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  full-build:
-    name: Full Build & Publish Artifacts
+  check:
+    name: SemVer & Change Detection
     runs-on: ubuntu-latest
+    outputs:
+      app_version: ${{ steps.semver.outputs.app_version }}
+      needs_build: ${{ steps.build_gate.outputs.needs_build }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -39,6 +42,52 @@ jobs:
           python3 .github/scripts/check_semver.py --mode push --git-ref "$GIT_REF"
           APP_VERSION="$(grep -E '^appVersion=' gradle.properties | cut -d= -f2- | tr -d '[:space:]')"
           echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Check if release APK build is required
+        id: build_gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          CURRENT_SHA: ${{ github.sha }}
+          APP_VERSION: ${{ steps.semver.outputs.app_version }}
+        run: |
+          NEEDS_BUILD="false"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] || [[ "$GIT_REF" == refs/tags/* ]]; then
+            NEEDS_BUILD="true"
+          elif ! gh release view "v${APP_VERSION}" >/dev/null 2>&1; then
+            NEEDS_BUILD="true"
+          elif [ -z "$BEFORE_SHA" ] || [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            NEEDS_BUILD="true"
+          elif CHANGED_FILES="$(git diff --name-only "$BEFORE_SHA" "$CURRENT_SHA")"; then
+            echo "Changed files since $BEFORE_SHA:"
+            echo "${CHANGED_FILES:-<none>}"
+            while IFS= read -r file; do
+              [ -z "$file" ] && continue
+              case "$file" in
+                app/*|gradle/*|build.gradle.kts|settings.gradle.kts|gradle.properties|gradlew|gradlew.bat|.github/workflows/release-build.yml|.github/scripts/*)
+                  NEEDS_BUILD="true"
+                  break
+                  ;;
+              esac
+            done <<< "$CHANGED_FILES"
+          else
+            NEEDS_BUILD="true"
+          fi
+          echo "needs_build=${NEEDS_BUILD}" >> "$GITHUB_OUTPUT"
+          echo "Release build required: ${NEEDS_BUILD}"
+
+  full-build:
+    name: Full Build & Publish Artifacts
+    needs: check
+    if: ${{ needs.check.outputs.needs_build == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -87,14 +136,14 @@ jobs:
       - name: Upload APK artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: firetv-exporter-${{ steps.semver.outputs.app_version }}-apks
+          name: firetv-exporter-${{ needs.check.outputs.app_version }}-apks
           retention-days: 90
           path: dist-apks/*
 
       - name: Create GitHub Release for new SemVer version
         env:
           GH_TOKEN: ${{ github.token }}
-          APP_VERSION: ${{ steps.semver.outputs.app_version }}
+          APP_VERSION: ${{ needs.check.outputs.app_version }}
           TARGET_SHA: ${{ github.sha }}
         run: |
           TAG_NAME="v${APP_VERSION}"

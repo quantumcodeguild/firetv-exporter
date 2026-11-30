@@ -2,9 +2,13 @@
 """Validate SemVer 2.0.0 compliance, PR SemVer labels, and monotonic version rules."""
 
 import argparse
+import json
+import os
 import re
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 SEMVER_RE = re.compile(
@@ -16,7 +20,8 @@ SEMVER_RE = re.compile(
 
 CONVENTIONAL_PR_RE = re.compile(
     r"^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)"
-    r"(\([a-zA-Z0-9._/-]+\))?!?: .+"
+    r"(\([a-zA-Z0-9._/-]+\))?!?: .+",
+    re.IGNORECASE,
 )
 
 LABEL_ALIASES = {
@@ -104,6 +109,33 @@ def git_show_file(ref: str, path: str) -> str | None:
     return res.stdout
 
 
+def fetch_live_pr_metadata(pr_number: str) -> tuple[str, str] | None:
+    token = os.environ.get("GH_TOKEN", "").strip()
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    if not (token and repo and pr_number.strip()):
+        return None
+    url = f"https://api.github.com/repos/{repo}/pulls/{pr_number.strip()}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "firetv-exporter-semver-check",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        title = data.get("title", "")
+        labels = ",".join(
+            lbl.get("name", "") for lbl in data.get("labels", []) if isinstance(lbl, dict) and lbl.get("name")
+        )
+        return title, labels
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        print(f"WARNING: Could not fetch live PR metadata ({exc}); falling back to event payload.")
+        return None
+
+
 def resolve_pr_semver_label(raw_labels: str) -> str:
     found = set()
     for lbl in re.split(r"[\n,]+", raw_labels):
@@ -165,6 +197,7 @@ def main() -> int:
     parser.add_argument("--base-ref", default="")
     parser.add_argument("--pr-title", default="")
     parser.add_argument("--pr-labels", default="")
+    parser.add_argument("--pr-number", default="")
     parser.add_argument("--git-ref", default="")
     args = parser.parse_args()
 
@@ -173,15 +206,25 @@ def main() -> int:
     print(f"Current gradle.properties: appVersion={curr_ver}, appVersionCode={curr_code}")
 
     if args.mode == "pr":
-        if args.pr_title and not CONVENTIONAL_PR_RE.match(args.pr_title.strip()):
+        pr_title = args.pr_title
+        pr_labels = args.pr_labels
+        live = fetch_live_pr_metadata(args.pr_number)
+        if live is not None:
+            pr_title, pr_labels = live
+            print(f"Fetched live PR #{args.pr_number.strip()} metadata from GitHub API.")
+
+        print(f"Evaluating PR title: {pr_title!r}")
+        print(f"Evaluating PR labels: {pr_labels!r}")
+
+        if not CONVENTIONAL_PR_RE.match(pr_title.strip()):
             print(
-                f"ERROR: PR title '{args.pr_title}' must follow Conventional Commits for SemVer "
+                f"ERROR: PR title '{pr_title}' must follow Conventional Commits for SemVer "
                 "(e.g. 'feat: ...', 'fix: ...', 'feat!: ...', 'ci: ...', 'docs: ...').",
                 file=sys.stderr,
             )
             return 1
 
-        bump = resolve_pr_semver_label(args.pr_labels)
+        bump = resolve_pr_semver_label(pr_labels)
 
         if args.base_ref:
             base_text = git_show_file(f"origin/{args.base_ref}", "gradle.properties")
