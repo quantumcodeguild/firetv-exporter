@@ -1,17 +1,16 @@
 # Code owners for firetv-exporter.
 # GitHub requires the last matching pattern's owner(s) to approve PRs when
 # "Require review from Code Owners" is enabled in repository rulesets.
-# You can replace jodybrown@gmail.com with your GitHub @username or @org/team.
 
 # Default owner for all files
-* jodybrown@gmail.com
+* @jodybrown @quantumcodeguild/owners
 
 # CI/CD workflows, SemVer checks, and GitHub config
-/.github/ jodybrown@gmail.com
+# /.github/ @quantumcodeguild/developers
 
 # Android app sources, Gradle build scripts, and version properties
-/app/ jodybrown@gmail.com
-/gradle/ jodybrown@gmail.com
-/build.gradle.kts jodybrown@gmail.com
-/settings.gradle.kts jodybrown@gmail.com
-/gradle.properties jodybrown@gmail.com
+# /app/ @quantumcodeguild/developers
+# /gradle/ @quantumcodeguild/developers
+# /build.gradle.kts @quantumcodeguild/developers
+# /settings.gradle.kts @quantumcodeguild/developers
+# /gradle.properties @quantumcodeguild/developers
