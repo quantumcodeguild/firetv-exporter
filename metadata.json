@@ -1,0 +1,6 @@
+{
+  "name": "FireTV Exporter",
+  "description": "Sideloadable Prometheus metrics exporter for Amazon Fire TV OS with HTTP SD and mDNS discovery",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

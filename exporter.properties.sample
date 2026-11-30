@@ -1,0 +1,17 @@
+# FireTV Prometheus Exporter configuration overrides
+# Push to device:
+#   adb push exporter.properties.sample /sdcard/Android/data/com.quantumcodeguild.firetvexporter/files/exporter.properties
+
+port=9100
+bindAddress=0.0.0.0
+cacheTtlSeconds=0
+mdnsEnabled=true
+# mdnsInstanceName=FireTV Living Room
+startOnBoot=true
+holdWakeLock=true
+appsDetailed=true
+# authToken=change-me-to-a-strong-random-token
+extraLabels=room=living_room
+enabledCollectors=cpu,memory,storage,thermal,network,display,info,apps,process
+clockTicksPerSecond=100
+storageMounts=/storage/emulated/0,/data,/system,/cache

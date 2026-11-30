@@ -1,0 +1,289 @@
+You are an expert Android/Kotlin engineer. Build a complete, production-quality, sideloadable Android app for Amazon Fire TV OS that turns a Fire TV Stick / Fire TV Cube into a Prometheus exporter.
+
+The app must be discoverable on the LAN and scrapeable by a standard Prometheus server. It must expose as many useful hardware and software metrics as Android permits WITHOUT requiring root access, and must degrade gracefully when a data source is unavailable.
+
+=== 1. MISSION ===
+
+Produce a self-contained Gradle Android project in the repository root that:
+  - Runs as a foreground service on Fire TV OS (Android TV based; Fire OS 7 = Android 9/API 28, Fire OS 8 = Android 11/API 30).
+  - Serves Prometheus text-format metrics over HTTP on port 9100 by default.
+  - Advertises itself for discovery via (a) a built-in Prometheus HTTP service-discovery endpoint and (b) mDNS/DNS-SD.
+  - Exposes hardware metrics (CPU, memory, storage, temperature, network, display, uptime) and software metrics (device info, installed apps/versions, running processes, exporter self-metrics).
+  - Is navigable with a Fire TV remote (D-pad + Select + Back), NOT touch-only.
+  - Has unit tests and instrumentation tests.
+
+=== 2. NON-NEGOTIABLE CONSTRAINTS ===
+
+  - Language: Kotlin. Build: Gradle Kotlin DSL (`build.gradle.kts`), Gradle wrapper MUST be generated and committed (`gradlew`, `gradlew.bat`, `gradle/wrapper/gradle-wrapper.jar`, `gradle/wrapper/gradle-wrapper.properties`).
+  - Do NOT require root. Read `/proc` and `/sys` where the Android sandbox allows; wrap EVERY such read in try/catch and fall back to a public Android API or skip the metric.
+  - Do NOT rely on hidden/non-SDK APIs unless accessed reflectively behind a feature guard with a safe fallback. Prefer `/proc`, `/sys`, `ActivityManager`, `StatFs`, `TrafficStats`, `ConnectivityManager`, `PackageManager`, `WindowManager`, `Build`.
+  - No hardcoded secrets, tokens, keystore passwords, or device serial numbers in source.
+  - Cleartext HTTP is intentional (LAN-only metrics); do not add TLS unless the user explicitly opts in via config.
+  - All collector failures MUST be counted and MUST NOT cause `/metrics` to return an error. `/metrics` must always return HTTP 200 (except auth failure) with whatever metrics could be collected.
+  - Keep label cardinality bounded. Detailed per-app labels are configurable and documented.
+
+=== 3. PROJECT CONVENTIONS (MUST MATCH THE EXISTING BUILD TOOLING) ===
+
+  - Root project name: `firetv-exporter`. Single module: `:app`.
+  - applicationId: `com.jodybrown.firetvexporter`.
+  - Kotlin namespace: `com.jodybrown.firetvexporter`.
+  - compileSdk = 34, minSdk = 23, targetSdk = 34, JVM toolchain = 17.
+  - Gradle wrapper version: 8.7 (or newer 8.x). AGP 8.5+.
+  - Version from `gradle.properties`: `appVersion=1.0.0`, `appVersionCode=1`. Map `appVersion` to `versionName` and `appVersionCode` to `versionCode`.
+  - Define a signing config named `"release"` in `app/build.gradle.kts`. It MUST read credentials from environment variables ONLY:
+      KEYSTORE_FILE, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD
+    If any of these are missing, the release build must still compile as an unsigned APK (do not fail the build) so local `assembleRelease` works without secrets.
+  - Expected APK outputs (the Makefile and CI workflows depend on these exact paths):
+      app/build/outputs/apk/debug/app-debug.apk
+      app/build/outputs/apk/release/app-release.apk
+  - Provide `./gradlew` tasks: `testDebugUnitTest`, `lintDebug`, `assembleDebug`, `assembleRelease`, `connectedDebugAndroidTest`.
+  - Add `android:usesCleartextTraffic="true"` in the application tag.
+
+=== 4. RECOMMENDED FILE LAYOUT ===
+
+  app/src/main/AndroidManifest.xml
+  app/src/main/java/com/jodybrown/firetvexporter/
+      FireTvExporterApp.kt          // Application class, initializes config + logging
+      config/ExporterConfig.kt      // Defaults, SharedPreferences, properties-file overlay
+      config/Defaults.kt
+      server/MetricsServer.kt       // ServerSocket-based HTTP server, routing, auth, keep-alive off
+      server/HttpSdJson.kt          // Prometheus HTTP SD JSON response builder
+      server/StatusPage.kt          // Simple HTML status page (no web framework)
+      exposition/PrometheusWriter.kt// Text format builder, HELP/TYPE, escaping, sorting
+      exposition/Metric.kt          // Metric/Counter/Gauge model + labels
+      collector/Collector.kt        // interface: name(), collect(ctx): List<MetricFamily>
+      collector/CollectorRegistry.kt// Runs collectors, times them, counts errors
+      collector/CpuCollector.kt
+      collector/MemoryCollector.kt
+      collector/StorageCollector.kt
+      collector/ThermalCollector.kt
+      collector/NetworkCollector.kt
+      collector/DisplayCollector.kt
+      collector/InfoCollector.kt
+      collector/AppsCollector.kt
+      collector/ProcessCollector.kt
+      collector/SelfCollector.kt
+      util/ProcReader.kt            // Safe file reads with size caps + timeouts
+      util/UnitConverters.kt
+      discovery/MdnsAdvertiser.kt   // JmDNS + WifiManager.MulticastLock, guarded
+      service/ExporterService.kt    // Foreground service, ownership of server + mdns + locks
+      service/BootReceiver.kt
+      ui/MainActivity.kt            // Leanback launcher status screen, D-pad friendly
+      ui/SettingsActivity.kt        // D-pad friendly settings (or Leanback Preferences)
+  app/src/main/res/...              // layouts, values (strings, styles, themes), drawable (notification icon)
+  app/src/test/java/...             // JUnit5 unit tests
+  app/src/androidTest/java/...      // instrumentation tests
+  gradle.properties, settings.gradle.kts, build.gradle.kts, app/build.gradle.kts, .gitignore
+
+  Dependencies: keep minimal. Allowed:
+    - androidx.core:core-ktx, androidx.appcompat:appcompat (or androidx.activity)
+    - androidx.preference:preference-ktx (if using XML preferences) OR plain Views
+    - org.jmdns:jmdns:3.5.1 for mDNS (optional at runtime; guard with try/catch and a config toggle)
+    - org.junit.jupiter:junit-jupiter, androidx.test.ext:junit, androidx.test.espresso:espresso-core for tests
+  Do not add Ktor, OkHttp, NanoHTTPD, or any web framework — implement the HTTP server with java.net.ServerSocket.
+
+=== 5. HTTP SERVER SPEC ===
+
+  - Implement with `java.net.ServerSocket` bound to configurable address (default `0.0.0.0`) and port (default `9100`). Use `Executors.newCachedThreadPool()` with named threads and a bounded request body/size guard. HTTP/1.1, but close the connection after each response (`Connection: close`) to keep the parser simple. Only GET is supported; respond 405 to others.
+  - Parse request line + headers safely: cap request line at 8 KB, headers at 16 KB, ignore body, reject malformed requests with 400.
+  - Routes:
+      GET /metrics            -> Prometheus text exposition (see section 6).
+          Query params (optional): `collector=cpu,memory` to filter, `force=true` to bypass cache.
+      GET /http_sd  (alias /sd) -> Prometheus HTTP service-discovery JSON:
+          [ { "targets": ["<lan-ip>:<port>"], "labels": { "device": "<model>", "instance_label": "<configured name>" } } ]
+          Must reflect the CURRENT LAN IP at request time (recompute, do not cache stale IP).
+      GET /healthz            -> 200 with body `ok\n` (never requires auth, for k8s/uptime probes).
+      GET /version            -> JSON with app version, versionCode, Kotlin, SDK, uptime.
+      GET /                   -> small HTML status page: device info, configured labels, port, enabled collectors, last scrape time, links to /metrics and /http_sd, and a copyable Prometheus config snippet.
+      GET /favicon.ico        -> 204.
+  - Response headers: `Content-Type: text/plain; version=0.0.4; charset=utf-8` for /metrics, `application/json; charset=utf-8` for JSON routes, `text/html; charset=utf-8` for /, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`.
+  - Optional bearer token auth: if `authToken` is non-empty, require `Authorization: Bearer <token>` for every route except /healthz. Deny with 401 + `WWW-Authenticate: Bearer`.
+  - Cache: by default collect fresh on each scrape. If `cacheTtlSeconds > 0`, cache the rendered payload for that many seconds; `force=true` bypasses. Use a lock so concurrent scrapes share one collection.
+  - Set socket SO_REUSEADDR, and handle bind failures by logging + showing an error on the status screen instead of crashing.
+
+=== 6. PROMETHEUS EXPOSITION RULES ===
+
+  - Emit `# HELP <name> <help>` and `# TYPE <name> <counter|gauge>` before each family. Counters end in `_total`.
+  - Sanitize metric names to `[a-zA-Z_:][a-zA-Z0-9_:]*` and label names to `[a-zA-Z_][a-zA-Z0-9_]*`.
+  - Escape label values: `\` -> `\\`, `"` -> `\"`, newline -> `\n`.
+  - Emit labels in deterministic sorted order, then apply configured global constant labels to EVERY family (global labels lose to a family's own label of the same name — document this).
+  - Use `Double` values; use `NaN` only if absolutely necessary (prefer omitting a sample entirely). Use `Instant.now().toEpochMilli()` only for `_info`-style timestamps; do NOT attach timestamps to normal samples.
+  - Sort families by name and samples by label set for stable diffs.
+  - Render with `StringBuilder` + `Locale.US` so decimal separator is always `.`.
+
+=== 7. METRIC CATALOG (implement all sources; exact names) ===
+
+  Prefix all metrics with `firetv_`. For each, state HELP text. Sources and fallbacks:
+
+  -- Hardware: CPU --
+  * firetv_cpu_seconds_total{core,mode} (counter). Source: /proc/stat fields user,nice,system,idle,iowait,irq,softirq,steal. Convert jiffies to seconds with CLK_TCK (default 100; constant in Defaults, overridable). Include `guest`/`guest_nice` if present.
+  * firetv_cpu_cores (gauge). Source: count of `processor` lines in /proc/cpuinfo, fallback `Runtime.getRuntime().availableProcessors()`.
+  * firetv_cpu_frequency_khz{core} (gauge). Source: /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq. Skip offline CPUs (read /sys/devices/system/cpu/cpu*/online). Fallback: omit family.
+  * firetv_load1 / firetv_load5 / firetv_load15 (gauges). Source: /proc/loadavg.
+
+  -- Hardware: Thermal --
+  * firetv_temperature_celsius{zone,type} (gauge). Source: /sys/class/thermal/thermal_zone*/temp (millidegrees -> /1000.0) plus sibling `type` file as the `type` label. Also check /sys/class/hwmon/hwmon*/temp*_input if no thermal_zone found. Fallback: omit family; increment self-error counter.
+  * firetv_thermal_throttling_state (gauge 0/1 or 0..N). Source (guarded/reflective): `PowerManager.getThermalHeadroom()` if available, else parse /sys/class/thermal/thermal_zone*/mode ("enabled"/"disabled"). Fallback: constant 0 with a `firetv_thermal_available` gauge 0/1 so dashboards can distinguish "not throttling" from "unsupported".
+
+  -- Hardware: Memory --
+  * firetv_memory_bytes{type} (gauge). Source: /proc/meminfo keys MemTotal, MemFree, MemAvailable, Buffers, Cached, SReclaimable, SwapTotal, SwapFree, Shmem. Convert kB -> bytes. Fallback: ActivityManager.MemoryInfo for total/available.
+  * firetv_memory_available_bytes (gauge). Source: ActivityManager.getMemoryInfo().availMem.
+  * firetv_memory_threshold_bytes (gauge). Source: ActivityManager.MemoryInfo.threshold.
+  * firetv_memory_low (gauge 0/1). Source: ActivityManager.MemoryInfo.lowMemory.
+  * firetv_process_memory_bytes{type} (gauge). Source: Debug.MemoryInfo.getMemoryStat("summary.pss"/"summary.private-dirty"...) for the exporter process only.
+
+  -- Hardware: Storage --
+  * firetv_storage_bytes{mount,type} (gauge, type=total|free|available). Source: StatFs on configurable mount points: `/storage/emulated/0`, `/data`, `/system`, `/cache` (skip failures).
+  * firetv_storage_files{mount,type} (gauge, type=total|free). Same StatFs calls.
+
+  -- Hardware: Network --
+  * firetv_network_receive_bytes_total{iface} and firetv_network_transmit_bytes_total{iface} (counters). Source: TrafficStats.getTotalRxBytes()/getTotalTxBytes() aggregated under `iface="all"`; if per-interface data is obtainable from `/sys/class/net/<iface>/statistics/rx_bytes|tx_bytes`, emit those too. Fallback: omit if TrafficStats returns UNSUPPORTED (-1).
+  * firetv_network_wifi_signal_dbm (gauge). Guarded: WifiManager.getConnectionInfo().getRssi() with ACCESS_WIFI_STATE; on Android 12+ location permission may be required — if denied, skip and count error.
+  * firetv_network_connected{type} (gauge 0/1, type=wifi|ethernet|vpn|mobile). Source: ConnectivityManager.allNetworks + NetworkCapabilities.
+
+  -- Hardware: Display / HDMI --
+  * firetv_display_width_pixels, firetv_display_height_pixels (gauges). Source: WindowManager.currentWindowMetrics bounds (API 30+) or Display.getRealMetrics() fallback.
+  * firetv_display_refresh_rate_hz (gauge). Source: Display.getRefreshRate().
+  * firetv_display_density_dpi (gauge). Source: DisplayMetrics.densityDpi.
+  * firetv_hdmi_connected (gauge 0/1). Guarded: HdmiControlManager on API 30+ (try reflective/API call, catch all). Fallback: omit.
+
+  -- Hardware: Uptime / power --
+  * firetv_uptime_seconds (gauge). Source: /proc/uptime first field; fallback SystemClock.elapsedRealtime()/1000.
+  * firetv_boot_time_seconds (gauge). Computed: System.currentTimeMillis()/1000 - uptime.
+  * firetv_battery_level_percent and firetv_battery_charging (gauges) ONLY if a battery is actually present (Fire TV sticks have none): guard with BatteryManager intent/BatteryManager.EXTRA_PRESENT and skip otherwise.
+
+  -- Software: device info --
+  * firetv_info{...} (gauge, value 1). Labels: model, product, device, board, brand, manufacturer, android_version, sdk_int, build_id, fingerprint, abi, kernel_version, serial_hash (SHA-256 of Build.SERIAL or ANDROID_ID truncated to 16 hex; NEVER the raw serial), exporter_version, os_name="FireTV".
+    Source: Build.*, /proc/version for kernel, Build.SUPPORTED_ABIS[0].
+  * `Build.SERIAL` may be "unknown" or require READ_PHONE_STATE; fall back to `Settings.Secure.ANDROID_ID` and hash it. Never log the raw identifier.
+
+  -- Software: apps --
+  * firetv_apps_installed_total (gauge). Source: PackageManager.getInstalledPackages(0).size.
+  * firetv_app_info{package,version_name,version_code,installer,is_system,is_enabled,target_sdk,first_install_seconds,last_update_seconds} (gauge, value 1). Emit per installed package when `appsDetailed=true` (default true). Use PackageInfo.versionName, longVersionCode, applicationInfo.sourceDir-derived installer via getInstallerPackageName(), flags for system/enabled, applicationInfo.targetSdkVersion, firstInstallTime, lastUpdateTime. Bound label values (truncate versionName to 64 chars).
+  * firetv_apps_by_installer{installer} (gauge). Aggregated count per installer (e.g., `com.amazon.venezia`, `null`, `com.android.vending`) — enabled even when appsDetailed=false.
+  * Require QUERY_ALL_PACKAGES permission on API 30+ so `getInstalledPackages` returns the full list; handle NameNotFoundException and SecurityException per package.
+
+  -- Software: processes --
+  * firetv_process_info{process,importance} (gauge, value 1). Source: ActivityManager.getRunningAppProcesses() (guarded; on newer Android it returns only the app's own process and possibly a few others). Fallback: omit with a `firetv_process_listing_supported` gauge 0/1.
+
+  -- Exporter self-metrics --
+  * firetv_exporter_info{version,port,mdns_enabled,cache_ttl_seconds} (gauge 1)
+  * firetv_exporter_uptime_seconds (gauge)
+  * firetv_scrape_duration_seconds (gauge) — last full collection duration.
+  * firetv_scrape_requests_total{code} (counter) — count requests by HTTP status code.
+  * firetv_collector_duration_seconds{collector} (gauge) — last duration per collector.
+  * firetv_collector_last_success_seconds{collector} (gauge) — epoch seconds of last success.
+  * firetv_collector_errors_total{collector} (counter) — incremented on any collector failure.
+  * firetv_cache_hits_total / firetv_cache_misses_total (counters) when caching enabled.
+
+=== 8. DISCOVERY ===
+
+  a) HTTP SD: `/http_sd` returns EXACTLY a JSON array (no envelope) of Prometheus SD targets as shown in section 5. Document this snippet in the status page and README:
+       scrape_configs:
+         - job_name: firetv
+           http_sd_configs:
+             - url: http://<device-hostname-or-ip>:9100/http_sd
+           relabel_configs:
+             - source_labels: [__address__]
+               target_label: instance
+  b) mDNS/DNS-SD: register `_firetv-exporter._tcp.local.` with instance name from config (default `FireTV Exporter <model>`), port = configured port, TXT records: `path=/metrics`, `sd=/http_sd`, `model=<model>`, `version=<version>`, `device=<configured name>`. Use JmDNS + `WifiManager.MulticastLock`; acquire the lock before registering and release on stop. If JmDNS is unavailable or registration fails, log and continue — mDNS is best-effort. Also register `_prometheus-http._tcp.local.` with `path=/metrics` if it does not conflict.
+  c) Document `file_sd_configs` as a third option using `scripts/discover.sh` (already in this repo) which browses mDNS with avahi-browse/dns-sd and writes `file_sd` JSON.
+
+=== 9. CONFIGURATION ===
+
+  Define `ExporterConfig` with these keys, defaults, and precedence (properties-file > SharedPreferences > Defaults):
+
+    port                 = 9100
+    bindAddress          = "0.0.0.0"
+    cacheTtlSeconds      = 0        // 0 = always fresh
+    mdnsEnabled          = true
+    mdnsInstanceName     = "FireTV Exporter <model>"
+    startOnBoot          = true
+    holdWakeLock         = true
+    appsDetailed         = true
+    authToken            = ""
+    extraLabels          = {}      // map applied to all metrics, e.g. room=living_room
+    enabledCollectors    = all of: cpu,memory,storage,thermal,network,display,info,apps,process
+    clockTicksPerSecond  = 100
+    storageMounts        = ["/storage/emulated/0", "/data", "/system", "/cache"]
+
+  - Persist user edits in SharedPreferences via `SettingsActivity`.
+  - ALSO read an optional properties file at `<externalFilesDir>/exporter.properties` on every service start (key=value lines, `#` comments). This allows fleet/adb/MDM deployment: `adb push exporter.properties /sdcard/Android/data/com.jodybrown.firetvexporter/files/`. Log which keys were overridden (values of authToken must be masked in logs).
+  - SettingsActivity must be fully D-pad navigable: every focusable view has `android:focusable="true"`, explicit `android:nextFocusUp/Down/Left/Right`, visible focus states, and a Save button. Back returns to MainActivity. No touch-only gestures.
+  - MainActivity (LEANBACK_LAUNCHER) shows: running/stopped state, LAN IP + port, links/buttons for "Open settings", "Copy scrape URL", "Restart exporter", and last error. All D-pad navigable.
+
+=== 10. LIFECYCLE, PERMISSIONS, MANIFEST ===
+
+  Manifest requirements:
+    - `<uses-feature android:name="android.software.leanback" android:required="false" />`
+    - `<uses-feature android:name="android.hardware.touchscreen" android:required="false" />`
+    - `<uses-feature android:name="android.hardware.wifi" android:required="false" />`
+    - Permissions: INTERNET, ACCESS_NETWORK_STATE, ACCESS_WIFI_STATE, CHANGE_WIFI_MULTICAST_STATE, WAKE_LOCK, RECEIVE_BOOT_COMPLETED, FOREGROUND_SERVICE, FOREGROUND_SERVICE_SPECIAL_USE (API 34), QUERY_ALL_PACKAGES (API 30+ for app inventory), POST_NOTIFICATIONS (API 33+).
+    - MainActivity intent-filter: `android.intent.action.MAIN` + `android.intent.category.LEANBACK_LAUNCHER` (also include LAUNCHER so it appears in normal launchers for debugging).
+    - Service: `android:exported="false"`, `android:foregroundServiceType="specialUse"` with `<property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="prometheus_exporter" />`.
+    - Receiver: `android:exported="true"`, listens BOOT_COMPLETED, LOCKED_BOOT_COMPLETED, QUICKBOOT_POWERON, MY_PACKAGE_REPLACED.
+    - Application: `android:usesCleartextTraffic="true"`, `android:allowBackup="false"`.
+
+  ExporterService:
+    - Start as foreground service with a persistent notification (channel `firetv_exporter`, IMPORTANCE_LOW) showing IP:port and a Stop action (PendingIntent to a broadcast or the service).
+    - Own the MetricsServer, MdnsAdvertiser, partial WakeLock, and WifiManager.WifiLock (WIFI_MODE_FULL_HIGH_PERF). Acquire in onCreate/onStartCommand, release in onDestroy.
+    - Use START_STICKY. Handle `ACTION_START`, `ACTION_STOP`, `ACTION_RESTART`.
+    - BootReceiver starts the service only if `startOnBoot=true`.
+    - Request POST_NOTIFICATIONS at runtime on API 33+ before starting FGS if not granted; still start the service if denied (log it).
+
+=== 11. ERROR HANDLING & SELF-OBSERVABILITY ===
+
+  - CollectorRegistry runs each enabled collector independently; one collector throwing must never prevent others or the HTTP response. Count errors in `firetv_collector_errors_total{collector}` and record last success timestamp.
+  - Every file read in util/ProcReader caps size (e.g., 256 KB) and uses try/catch; log at debug level with the path and reason, never the full contents.
+  - Log via android.util.Log with tag `FireTvExporter`; mask authToken and hash device IDs in all logs.
+  - `/metrics` returns 200 even if zero collectors succeeded; still emit self-metrics so the target shows as UP with visible errors.
+
+=== 12. SECURITY ===
+
+  - Default bind is 0.0.0.0 (needed for Prometheus on the LAN). Document that this exposes plaintext metrics to the LAN and recommend a trusted VLAN or setting `authToken`.
+  - Constant-time token comparison (MessageDigest.isEqual) for bearer auth.
+  - Do not expose any write/config endpoint over HTTP. Configuration changes are local-only via SettingsActivity or the properties file.
+  - SHA-256 hash any device identifier before putting it in a label or log.
+
+=== 13. TESTING ===
+
+  - Unit tests (JUnit5, `app/src/test`):
+      * PrometheusWriter: HELP/TYPE ordering, metric/label sanitization, escaping of `\`, `"`, newline, stable sorting, global-label precedence, `_total` counter naming.
+      * ProcReader parsers: feed fixture strings for /proc/stat, /proc/meminfo, /proc/loadavg, /proc/uptime, /sys/class/thermal/*/temp and assert parsed values; assert malformed/truncated input does not throw.
+      * HttpSdJson: produces valid single-target array with current IP.
+      * ExporterConfig: properties-file parsing, precedence, unknown keys ignored, authToken masked in toString.
+  - Instrumentation tests (`app/src/androidTest`):
+      * AppsCollector returns >= 1 package and self package present.
+      * StorageCollector returns total > 0 for a configured mount.
+      * MetricsServer starts on an ephemeral port, `/healthz` returns 200, `/metrics` returns 200 and contains `firetv_exporter_info`, auth rejects when token set.
+      * MdnsAdvertiser does not crash when MulticastLock is unavailable.
+  - Keep tests hermetic: no network dependency beyond loopback.
+
+=== 14. DELIVERABLES (files you must create/modify) ===
+
+  - All Gradle files, wrapper, manifest, resources, and Kotlin sources listed in section 4.
+  - `README.md` in the repo root: what the app is, build + install quickstart (pointing to `BUILDING.md`), example Prometheus `scrape_configs` (both http_sd and file_sd), metric highlights,Fire TV sideload instructions (`adb install -r`), and permissions explanation. Do not overwrite the existing `PROMPT.md` or `BUILDING.md` or `Makefile` or `.github/` — they are provided.
+  - `app/src/main/res/values/strings.xml` with all user-facing strings.
+  - A sample `/sdcard/Android/data/com.jodybrown.firetvexporter/files/exporter.properties` documented in README.
+
+=== 15. ACCEPTANCE CRITERIA ===
+
+  - `./gradlew testDebugUnitTest lintDebug assembleDebug assembleRelease` passes with no errors (unsigned release is acceptable).
+  - `adb install -r app/build/outputs/apk/debug/app-debug.apk` installs on a Fire TV Stick.
+  - App appears in Fire TV launcher, is D-pad navigable, and starts the foreground service.
+  - `curl http://<firetv-ip>:9100/healthz` returns `ok`.
+  - `curl http://<firetv-ip>:9100/metrics` returns 200 and includes at least: firetv_info, firetv_cpu_seconds_total, firetv_memory_bytes, firetv_storage_bytes, firetv_uptime_seconds, firetv_apps_installed_total, firetv_exporter_info, firetv_collector_errors_total.
+  - `curl http://<firetv-ip>:9100/http_sd` returns a JSON array whose target is `<firetv-ip>:9100`.
+  - Prometheus with the documented `http_sd_configs` shows the target as UP and scrapes without parse errors.
+  - Killing/rebooting the device restarts the exporter automatically when `startOnBoot=true`.
+  - No collector crash appears in logcat during a 10-minute soak with the screen off.
+
+=== 16. ANTI-GOALS / DO NOT ===
+
+  - Do not build a Compose UI requirement into the core app unless you also provide a non-Compose fallback; plain Views with explicit focus order are preferred for reliability on Fire OS.
+  - Do not add analytics, crash reporting, ads, or any outbound network calls except mDNS advertisement and the local HTTP server.
+  - Do not shell out to `su`, `getprop` via Runtime.exec for data you can get from the SDK, or install anything at runtime.
+  - Do not emit per-process metrics for all processes if the platform only returns the app's own process — expose the capability gauge instead.
+  - Do not change the applicationId, module name, signing-config name, or APK output paths — the provided Makefile and GitHub Actions workflows depend on them.
+
+Begin by creating the Gradle scaffolding and Defaults/Config classes, then implement the exposition layer and collectors, then the HTTP server, discovery, service, UI, and tests. Run `./gradlew testDebugUnitTest assembleDebug` at the end and report what passed and any platform limitations you hit.

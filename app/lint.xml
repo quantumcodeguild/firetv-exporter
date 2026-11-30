@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<lint>
+    <!-- QUERY_ALL_PACKAGES is explicitly required to export installed app metrics -->
+    <issue id="QueryAllPackagesPermission" severity="ignore" />
+    <!-- App is a headless background service with no TV launcher UI -->
+    <issue id="MissingLeanbackLauncher" severity="ignore" />
+    <issue id="MissingTvBanner" severity="ignore" />
+</lint>
