@@ -22,12 +22,28 @@ Build with the Gradle wrapper (JVM 17, Android SDK 34):
 
 ```bash
 chmod +x gradlew
-./gradlew testDebugUnitTest lintDebug assembleDebug assembleRelease
+./gradlew testDebugUnitTest lintDebug assembleDebug assembleRelease assembleAndroidTest
 ```
 
-Expected APK outputs:
-- `app/build/outputs/apk/debug/app-debug.apk`
-- `app/build/outputs/apk/release/app-release.apk` (reads `KEYSTORE_FILE`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD` from environment variables; builds unsigned if omitted)
+### APK Variants
+
+Gradle and GitHub Releases produce three APKs (using `appVersion` from `gradle.properties`, e.g. `1.0.0`):
+
+| APK | Path | Purpose |
+| --- | --- | --- |
+| **Debug** | `app/build/outputs/apk/debug/firetv-exporter-<version>-debug.apk` | Signed automatically with Android's debug keystore (`debuggable = true`). Ready for immediate sideloading via `adb install`, attaching a debugger, or running instrumentation tests against. |
+| **Release** | `app/build/outputs/apk/release/firetv-exporter-<version>-release.apk` | Non-debuggable build (`debuggable = false`) for long-term deployment. Signed when `KEYSTORE_FILE`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, and `KEY_PASSWORD` are set (or the corresponding GitHub Secrets in CI); otherwise copied from `*-release-unsigned.apk` and **must be signed before Fire TV / Android will install it**. |
+| **AndroidTest** | `app/build/outputs/apk/androidTest/debug/firetv-exporter-<version>-debug-androidTest.apk` | Instrumentation test suite (`ExporterInstrumentationTest`). Not installed for normal exporter use; runs on-device tests alongside `firetv-exporter-<version>-debug.apk`. |
+
+> **Switching between Debug and Release:** Both variants share the same application ID (`com.quantumcodeguild.firetvexporter`) but use different signing keys. Uninstall the existing app (`adb uninstall com.quantumcodeguild.firetvexporter`) before switching between a debug build and a signed release build.
+
+To run the instrumentation tests on a connected Fire TV / Android device or emulator:
+
+```bash
+adb install -r app/build/outputs/apk/debug/firetv-exporter-<version>-debug.apk
+adb install -r app/build/outputs/apk/androidTest/debug/firetv-exporter-<version>-debug-androidTest.apk
+adb shell am instrument -w com.quantumcodeguild.firetvexporter.test/androidx.test.runner.AndroidJUnitRunner
+```
 
 ### Sideloading & Starting on Fire TV (Headless)
 
@@ -36,7 +52,7 @@ Expected APK outputs:
 
 ```bash
 adb connect <firetv-ip>:5555
-adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb install -r app/build/outputs/apk/debug/firetv-exporter-<version>-debug.apk
 
 # Recommended: exempt from Doze / App Standby so Fire OS does not throttle or kill it
 adb shell dumpsys deviceidle whitelist +com.quantumcodeguild.firetvexporter

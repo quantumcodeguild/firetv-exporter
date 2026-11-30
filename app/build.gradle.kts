@@ -5,6 +5,11 @@ plugins {
 
 val appVersion: String = providers.gradleProperty("appVersion").getOrElse("1.0.0")
 val appVersionCode: Int = providers.gradleProperty("appVersionCode").getOrElse("1").toInt()
+val apkBaseName = "firetv-exporter-$appVersion"
+
+base {
+    archivesName.set(apkBaseName)
+}
 
 val keystoreFileEnv: String? = System.getenv("KEYSTORE_FILE")
 val keystorePasswordEnv: String? = System.getenv("KEYSTORE_PASSWORD")
@@ -105,8 +110,8 @@ tasks.configureEach {
     if (name == "assembleRelease") {
         doLast {
             val releaseDir = layout.buildDirectory.dir("outputs/apk/release").get().asFile
-            val expectedApk = File(releaseDir, "app-release.apk")
-            val unsignedApk = File(releaseDir, "app-release-unsigned.apk")
+            val expectedApk = File(releaseDir, "$apkBaseName-release.apk")
+            val unsignedApk = File(releaseDir, "$apkBaseName-release-unsigned.apk")
             if (!expectedApk.exists() && unsignedApk.exists()) {
                 unsignedApk.copyTo(expectedApk, overwrite = true)
             }

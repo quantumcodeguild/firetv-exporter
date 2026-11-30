@@ -136,8 +136,8 @@ jobs:
           name: pr-${{ github.event.pull_request.number }}-test-build
           retention-days: 14
           path: |
-            app/build/outputs/apk/debug/app-debug.apk
-            app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+            app/build/outputs/apk/debug/firetv-exporter-*-debug.apk
+            app/build/outputs/apk/androidTest/debug/firetv-exporter-*-debug-androidTest.apk
             app/build/reports/tests/
             app/build/reports/lint-results-debug.html
             app/build/reports/lint-results-debug.xml
