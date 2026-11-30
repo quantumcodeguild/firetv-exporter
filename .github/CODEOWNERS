@@ -1,0 +1,16 @@
+# Code owners for firetv-exporter.
+# GitHub requires the last matching pattern's owner(s) to approve PRs when
+# "Require review from Code Owners" is enabled in repository rulesets.
+
+# Default owner for all files
+* @jodybrown @quantumcodeguild/owners
+
+# CI/CD workflows, SemVer checks, and GitHub config
+# /.github/ @quantumcodeguild/developers
+
+# Android app sources, Gradle build scripts, and version properties
+# /app/ @quantumcodeguild/developers
+# /gradle/ @quantumcodeguild/developers
+# /build.gradle.kts @quantumcodeguild/developers
+# /settings.gradle.kts @quantumcodeguild/developers
+# /gradle.properties @quantumcodeguild/developers
