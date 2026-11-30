@@ -2,6 +2,7 @@ name: PR Test Build & SemVer Check
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
 
 permissions:
   contents: read
@@ -12,7 +13,7 @@ concurrency:
 
 jobs:
   semver-check:
-    name: SemVer & PR Restrictions
+    name: SemVer & PR Label Check
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -25,16 +26,18 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Validate SemVer and PR title
+      - name: Validate SemVer label, version bump, and PR title
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
           BASE_REF: ${{ github.base_ref }}
         run: |
           git fetch origin "$BASE_REF" --depth=1 || true
           python3 .github/scripts/check_semver.py \
             --mode pr \
             --base-ref "$BASE_REF" \
-            --pr-title "$PR_TITLE"
+            --pr-title "$PR_TITLE" \
+            --pr-labels "$PR_LABELS"
 
   test-build:
     name: Unit Tests, Lint & Test APK
@@ -51,8 +54,11 @@ jobs:
           java-version: "17"
           cache: gradle
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Ensure Android SDK 34
+        run: |
+          SDKMANAGER="$(command -v sdkmanager || ls /usr/local/lib/android/sdk/cmdline-tools/*/bin/sdkmanager | sort -V | tail -n 1)"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
 
       - name: Run unit tests, lint, and test APK build
         run: |

@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Validate SemVer 2.0.0 compliance and monotonic version rules for FireTV Exporter."""
+"""Validate SemVer 2.0.0 compliance, PR SemVer labels, and monotonic version rules."""
 
 import argparse
-import os
 import re
 import subprocess
 import sys
@@ -20,6 +19,19 @@ CONVENTIONAL_PR_RE = re.compile(
     r"(\([a-zA-Z0-9._/-]+\))?!?: .+"
 )
 
+LABEL_ALIASES = {
+    "semver:major": "major",
+    "major": "major",
+    "semver:minor": "minor",
+    "minor": "minor",
+    "semver:patch": "patch",
+    "patch": "patch",
+    "semver:prerelease": "prerelease",
+    "prerelease": "prerelease",
+    "semver:none": "none",
+    "skip-semver": "none",
+}
+
 
 def parse_semver(version: str):
     m = SEMVER_RE.match(version.strip())
@@ -31,7 +43,6 @@ def parse_semver(version: str):
 
 
 def compare_prerelease(a: list[str], b: list[str]) -> int:
-    # No prerelease > any prerelease per SemVer 2.0.0 section 11.3
     if not a and not b:
         return 0
     if not a:
@@ -93,11 +104,67 @@ def git_show_file(ref: str, path: str) -> str | None:
     return res.stdout
 
 
+def resolve_pr_semver_label(raw_labels: str) -> str:
+    found = set()
+    for lbl in re.split(r"[\n,]+", raw_labels):
+        normalized = lbl.strip().lower()
+        if normalized in LABEL_ALIASES:
+            found.add(LABEL_ALIASES[normalized])
+    if len(found) == 0:
+        raise SystemExit(
+            "ERROR: PR must have exactly one SemVer label: "
+            "semver:major, semver:minor, semver:patch, semver:prerelease, or semver:none"
+        )
+    if len(found) > 1:
+        raise SystemExit(f"ERROR: PR has conflicting SemVer labels: {sorted(found)}")
+    return next(iter(found))
+
+
+def validate_pr_bump(bump: str, base_ver: str, base_code: int, curr_ver: str, curr_code: int):
+    bp = parse_semver(base_ver)
+    cp = parse_semver(curr_ver)
+    assert bp is not None and cp is not None
+
+    if bump == "none":
+        if curr_ver != base_ver or curr_code != base_code:
+            raise SystemExit(
+                f"ERROR: Label is 'semver:none', so appVersion ({base_ver} -> {curr_ver}) and "
+                f"appVersionCode ({base_code} -> {curr_code}) must remain unchanged."
+            )
+        return
+
+    if curr_code <= base_code:
+        raise SystemExit(
+            f"ERROR: Label 'semver:{bump}' requires incrementing appVersionCode "
+            f"(base={base_code}, current={curr_code})."
+        )
+
+    base_major, base_minor, base_patch, _ = bp
+    if bump == "major":
+        expected = f"{base_major + 1}.0.0"
+        if curr_ver != expected:
+            raise SystemExit(f"ERROR: Label 'semver:major' requires appVersion={expected}, found '{curr_ver}'.")
+    elif bump == "minor":
+        expected = f"{base_major}.{base_minor + 1}.0"
+        if curr_ver != expected:
+            raise SystemExit(f"ERROR: Label 'semver:minor' requires appVersion={expected}, found '{curr_ver}'.")
+    elif bump == "patch":
+        expected = f"{base_major}.{base_minor}.{base_patch + 1}"
+        if curr_ver != expected:
+            raise SystemExit(f"ERROR: Label 'semver:patch' requires appVersion={expected}, found '{curr_ver}'.")
+    elif bump == "prerelease":
+        if not cp[3]:
+            raise SystemExit(f"ERROR: Label 'semver:prerelease' requires a prerelease suffix (e.g. 1.0.1-rc.1), found '{curr_ver}'.")
+        if compare_semver(curr_ver, base_ver) <= 0:
+            raise SystemExit(f"ERROR: Prerelease '{curr_ver}' must be strictly greater than base '{base_ver}'.")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=["pr", "push"], required=True)
     parser.add_argument("--base-ref", default="")
     parser.add_argument("--pr-title", default="")
+    parser.add_argument("--pr-labels", default="")
     parser.add_argument("--git-ref", default="")
     args = parser.parse_args()
 
@@ -114,31 +181,18 @@ def main() -> int:
             )
             return 1
 
+        bump = resolve_pr_semver_label(args.pr_labels)
+
         if args.base_ref:
             base_text = git_show_file(f"origin/{args.base_ref}", "gradle.properties")
             if base_text:
                 base_ver, base_code = parse_gradle_properties(base_text)
-                cmp = compare_semver(curr_ver, base_ver)
-                if cmp < 0:
-                    print(
-                        f"ERROR: appVersion downgraded from {base_ver} to {curr_ver}.",
-                        file=sys.stderr,
-                    )
-                    return 1
-                if cmp > 0 and curr_code <= base_code:
-                    print(
-                        f"ERROR: appVersion bumped ({base_ver} -> {curr_ver}) without incrementing "
-                        f"appVersionCode ({base_code} -> {curr_code}).",
-                        file=sys.stderr,
-                    )
-                    return 1
-                if curr_code < base_code:
-                    print(
-                        f"ERROR: appVersionCode decreased ({base_code} -> {curr_code}).",
-                        file=sys.stderr,
-                    )
-                    return 1
-                print(f"PR version check passed against {args.base_ref} ({base_ver}/{base_code} -> {curr_ver}/{curr_code})")
+                validate_pr_bump(bump, base_ver, base_code, curr_ver, curr_code)
+                print(
+                    f"PR SemVer check passed ({bump}): {base_ver}/{base_code} -> {curr_ver}/{curr_code}"
+                )
+        else:
+            print(f"PR SemVer label check passed ({bump})")
 
     elif args.mode == "push":
         if args.git_ref.startswith("refs/tags/"):
@@ -158,20 +212,17 @@ def main() -> int:
                 return 1
             print(f"Tag SemVer check passed: {tag} == appVersion {curr_ver}")
 
-        # Ensure appVersion is >= latest existing v* SemVer tag
         tags_res = subprocess.run(["git", "tag", "--list", "v*"], capture_output=True, text=True, check=False)
-        semver_tags = []
         for t in tags_res.stdout.splitlines():
             t = t.strip()
             if t.startswith("v") and parse_semver(t[1:]):
-                semver_tags.append(t[1:])
-        for existing_ver in semver_tags:
-            if compare_semver(curr_ver, existing_ver) < 0:
-                print(
-                    f"ERROR: appVersion '{curr_ver}' is lower than existing SemVer tag 'v{existing_ver}'.",
-                    file=sys.stderr,
-                )
-                return 1
+                existing_ver = t[1:]
+                if compare_semver(curr_ver, existing_ver) < 0:
+                    print(
+                        f"ERROR: appVersion '{curr_ver}' is lower than existing SemVer tag 'v{existing_ver}'.",
+                        file=sys.stderr,
+                    )
+                    return 1
 
     return 0
 
