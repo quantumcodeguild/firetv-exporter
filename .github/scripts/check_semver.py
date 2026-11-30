@@ -191,6 +191,76 @@ def validate_pr_bump(bump: str, base_ver: str, base_code: int, curr_ver: str, cu
             raise SystemExit(f"ERROR: Prerelease '{curr_ver}' must be strictly greater than base '{base_ver}'.")
 
 
+def next_prerelease(base_ver: str) -> str:
+    bp = parse_semver(base_ver)
+    assert bp is not None
+    base_major, base_minor, base_patch, base_pre = bp
+    if not base_pre:
+        return f"{base_major}.{base_minor}.{base_patch + 1}-rc.1"
+    if base_pre[-1].isdigit():
+        new_pre = base_pre[:-1] + [str(int(base_pre[-1]) + 1)]
+    else:
+        new_pre = base_pre + ["1"]
+    return f"{base_major}.{base_minor}.{base_patch}-{'.'.join(new_pre)}"
+
+
+def compute_target_bump(
+    bump: str, base_ver: str, base_code: int, curr_ver: str, curr_code: int
+) -> tuple[str, int]:
+    bp = parse_semver(base_ver)
+    cp = parse_semver(curr_ver)
+    assert bp is not None and cp is not None
+    base_major, base_minor, base_patch, _ = bp
+
+    if bump == "none":
+        return base_ver, base_code
+
+    target_code = curr_code if curr_code > base_code else base_code + 1
+
+    if bump == "major":
+        return f"{base_major + 1}.0.0", target_code
+    if bump == "minor":
+        return f"{base_major}.{base_minor + 1}.0", target_code
+    if bump == "patch":
+        return f"{base_major}.{base_minor}.{base_patch + 1}", target_code
+    if bump == "prerelease":
+        if cp[3] and compare_semver(curr_ver, base_ver) > 0:
+            return curr_ver, target_code
+        return next_prerelease(base_ver), target_code
+
+    raise ValueError(f"Unsupported bump type: {bump}")
+
+
+def update_gradle_properties(text: str, new_ver: str, new_code: int) -> str:
+    lines = text.splitlines(keepends=True)
+    found_ver = False
+    found_code = False
+    out: list[str] = []
+
+    for line in lines:
+        stripped = line.lstrip()
+        if not stripped.startswith("#") and "=" in line:
+            key = line.split("=", 1)[0].strip()
+            eol = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+            if key == "appVersion":
+                out.append(f"appVersion={new_ver}{eol}")
+                found_ver = True
+                continue
+            if key == "appVersionCode":
+                out.append(f"appVersionCode={new_code}{eol}")
+                found_code = True
+                continue
+        out.append(line)
+
+    if out and not out[-1].endswith(("\n", "\r")):
+        out[-1] += "\n"
+    if not found_ver:
+        out.append(f"appVersion={new_ver}\n")
+    if not found_code:
+        out.append(f"appVersionCode={new_code}\n")
+    return "".join(out)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=["pr", "push"], required=True)
@@ -199,9 +269,11 @@ def main() -> int:
     parser.add_argument("--pr-labels", default="")
     parser.add_argument("--pr-number", default="")
     parser.add_argument("--git-ref", default="")
+    parser.add_argument("--apply-bump", action="store_true")
     args = parser.parse_args()
 
-    props_text = Path("gradle.properties").read_text(encoding="utf-8")
+    props_path = Path("gradle.properties")
+    props_text = props_path.read_text(encoding="utf-8")
     curr_ver, curr_code = parse_gradle_properties(props_text)
     print(f"Current gradle.properties: appVersion={curr_ver}, appVersionCode={curr_code}")
 
@@ -230,6 +302,18 @@ def main() -> int:
             base_text = git_show_file(f"origin/{args.base_ref}", "gradle.properties")
             if base_text:
                 base_ver, base_code = parse_gradle_properties(base_text)
+                if args.apply_bump:
+                    target_ver, target_code = compute_target_bump(
+                        bump, base_ver, base_code, curr_ver, curr_code
+                    )
+                    if (curr_ver, curr_code) != (target_ver, target_code):
+                        updated_text = update_gradle_properties(props_text, target_ver, target_code)
+                        props_path.write_text(updated_text, encoding="utf-8")
+                        curr_ver, curr_code = parse_gradle_properties(updated_text)
+                        print(
+                            f"Updated gradle.properties ({bump}): "
+                            f"base={base_ver}/{base_code} -> new={curr_ver}/{curr_code}"
+                        )
                 validate_pr_bump(bump, base_ver, base_code, curr_ver, curr_code)
                 print(
                     f"PR SemVer check passed ({bump}): {base_ver}/{base_code} -> {curr_ver}/{curr_code}"
